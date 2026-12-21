@@ -1,6 +1,9 @@
+import json
+
 from fastapi import FastAPI, Path, Query, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from fastapi.responses import HTMLResponse, FileResponse
+from llm_client import send_chat
 
 app = FastAPI()
 @app.get("/")
@@ -64,7 +67,7 @@ class User(BaseModel):
 def read_json(id: int):
     return {"name": f"XYZ Publications {id}", "age": 29}
 
-#异常处理
+# 异常处理
 @app.get("/error/{id}")
 def read_error(id: int):
     id_list = [1, 2, 3]
@@ -72,3 +75,53 @@ def read_error(id: int):
         raise HTTPException(status_code=404, detail="BookId not found")
     return {"id": id}
 
+# 使用接口调用大模型
+class ReqChat(BaseModel):
+    message: str
+@app.post("/ai/chat")
+def chat(req: ReqChat):
+    try:
+        messages = [
+            {"role": "system", "content": "你叫毛永豪"},
+            {"role": "user", "content": req.message}
+        ]
+        answer = send_chat(messages)
+        return {"reply" : answer}
+    except Exception as e:
+        error_text = str(e)
+        if "401" in error_text or "authorization" in error_text.lower():
+            raise HTTPException(401, detail="你的密钥不存在！")
+        if "timeout" in error_text:
+            raise HTTPException(504, detail="大模型请求超时！")
+        raise HTTPException(500, detail=f"调用模型失败：{error_text}")
+# 接收大模型json数据
+class ExtractResult(BaseModel):
+    name: str
+    phone: str
+    intent: str
+class ExtractReq(BaseModel):
+    text: str
+
+# 将大模型返回的数据然后，返回一个json数据给我
+
+def try_extract(text: str) -> ExtractResult:
+    msgs = [
+        {
+            "role": "system",
+            "content": "你是信息抽取工具，严格输出JSON，字段 name, phone, intent。没有对应信息就返回空字符串，不要输出别的文字。"
+        },
+        {"role": "user", "content": f"抽取这段文字：{text}"}
+    ]
+    answer = send_chat(msgs)
+    data = json.loads(answer)
+    return ExtractResult(**data)
+@app.post("/ai/extract")
+def ai_extract(req: ExtractReq):
+    try:
+        return try_extract(req.text)
+    except (json.JSONDecodeError, ValidationError):
+        # 失败，重试一次
+        try:
+            return try_extract(req.text)
+        except Exception:
+            raise HTTPException(status_code=422, detail="信息抽取失败，无法解析为指定JSON结构")
