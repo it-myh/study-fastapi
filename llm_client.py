@@ -21,6 +21,6 @@ def send_chat(messages: list):
         model=model_name,
         messages=messages,
         stream=False,
-        response_format={"type": "json_object"}
+        #response_format={"type": "json_object"}
     )
     return resp.choices[0].message.content

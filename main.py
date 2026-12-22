@@ -102,7 +102,7 @@ class ExtractResult(BaseModel):
 class ExtractReq(BaseModel):
     text: str
 
-# 将大模型返回的数据然后，返回一个json数据给我
+# 让大模型进行信息抽取，返回一个json数据给我
 
 def try_extract(text: str) -> ExtractResult:
     msgs = [
@@ -125,3 +125,45 @@ def ai_extract(req: ExtractReq):
             return try_extract(req.text)
         except Exception:
             raise HTTPException(status_code=422, detail="信息抽取失败，无法解析为指定JSON结构")
+
+# 让大模型保存会话记忆，下次对话时能记住上次对话的内容
+
+# 任务1：dict[str, list[dict]] 保存会话历史
+history_store: dict[str, list[dict]] = {}
+
+# 任务3：截断配置：保留最近 N 轮对话 + system 提示词
+KEEP_ROUND = 3  # 保留最近 3 轮一问一答
+SYSTEM_PROMPT = {"role": "system", "content": "你是一个乐于助人的助手"}
+# 任务2：根据 session_id 获取会话历史
+def get_trimmed_messages(session_id: str) -> list[dict]:
+    """拿到这个会话历史，并且截断"""
+    full_msg = history_store.get(session_id, [SYSTEM_PROMPT])
+    # 分离 system 消息（只取第一条 system）和后面的对话
+    system_msg = full_msg[0] if full_msg[0]["role"] == "system" else SYSTEM_PROMPT
+    chat_history = full_msg[1:]
+
+    # 一轮 = user + assistant；只保留最后的 KEEP_ROUND 轮
+    if len(chat_history) > KEEP_ROUND * 2:
+        chat_history = chat_history[-(KEEP_ROUND * 2):]
+
+    return [system_msg] + chat_history
+class ChatSessionReq(BaseModel):
+    session_id: str
+    message: str
+@app.post("/ai/chat_session")
+def chat_session(req: ChatSessionReq):
+    sid = req.session_id
+    # 获取截断之后的历史
+    msg_list = get_trimmed_messages(sid)
+    # 追加当前用户消息
+    msg_list.append({"role": "user", "content": req.message})
+
+    try:
+        answer = send_chat(msg_list)
+        # 把模型回答追加进历史
+        msg_list.append({"role": "assistant", "content": answer})
+        # 写回存储
+        history_store[sid] = msg_list
+        return {"reply": answer, "session_id": sid}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"调用失败：{str(e)}")
