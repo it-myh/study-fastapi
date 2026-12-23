@@ -1,9 +1,9 @@
 import json
-
+import asyncio
 from fastapi import FastAPI, Path, Query, HTTPException
 from pydantic import BaseModel, Field, ValidationError
-from fastapi.responses import HTMLResponse, FileResponse
-from llm_client import send_chat
+from fastapi.responses import HTMLResponse, FileResponse, StreamingResponse
+from llm_client import send_chat, send_chat_stream
 
 app = FastAPI()
 @app.get("/")
@@ -75,7 +75,7 @@ def read_error(id: int):
         raise HTTPException(status_code=404, detail="BookId not found")
     return {"id": id}
 
-# 使用接口调用大模型
+# 1.使用接口调用大模型
 class ReqChat(BaseModel):
     message: str
 @app.post("/ai/chat")
@@ -94,16 +94,15 @@ def chat(req: ReqChat):
         if "timeout" in error_text:
             raise HTTPException(504, detail="大模型请求超时！")
         raise HTTPException(500, detail=f"调用模型失败：{error_text}")
-# 接收大模型json数据
+
+# 2.接收大模型json数据
 class ExtractResult(BaseModel):
     name: str
     phone: str
     intent: str
 class ExtractReq(BaseModel):
     text: str
-
 # 让大模型进行信息抽取，返回一个json数据给我
-
 def try_extract(text: str) -> ExtractResult:
     msgs = [
         {
@@ -126,7 +125,8 @@ def ai_extract(req: ExtractReq):
         except Exception:
             raise HTTPException(status_code=422, detail="信息抽取失败，无法解析为指定JSON结构")
 
-# 让大模型保存会话记忆，下次对话时能记住上次对话的内容
+
+# 3.让大模型保存会话记忆，下次对话时能记住上次对话的内容
 
 # 任务1：dict[str, list[dict]] 保存会话历史
 history_store: dict[str, list[dict]] = {}
@@ -167,3 +167,35 @@ def chat_session(req: ChatSessionReq):
         return {"reply": answer, "session_id": sid}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"调用失败：{str(e)}")
+
+# 4.大模型流式输出
+class ChatReq(BaseModel):
+    message: str
+
+# 把 send_chat_stream 产出的文本片段包装成 SSE 格式（data: 内容 + 空行）
+def sse_stream(messages: list):
+    try:
+        for text in send_chat_stream(messages):
+            # SSE 规定每条数据行以 "data: " 开头；
+            # 片段自带的换行要变成多行 data:，否则会破坏帧结构
+            yield f"data: {text.replace(chr(10), chr(10) + 'data: ')}\n\n"
+    except Exception as e:
+        # 流一旦开始，HTTP 状态码已发出，错误只能作为流里的一条消息返回
+        yield f"data: [错误] 调用模型失败：{str(e)}\n\n"
+
+@app.post("/ai/chat/stream")
+async def chat_stream(req: ChatReq):
+    messages = [
+        {"role": "system", "content": "你是一个乐于助人的助手"},
+        {"role": "user", "content": req.message}
+    ]
+    return StreamingResponse(
+        sse_stream(messages),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no"
+        }
+    )
+
